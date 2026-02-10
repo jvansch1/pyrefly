@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::cmp::Reverse;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -186,10 +187,43 @@ pub enum DisplayTypeErrors {
 const RESOLVE_EXPORT_INITIAL_GAS: Gas = Gas::new(100);
 pub const MIN_CHARACTERS_TYPED_AUTOIMPORT: usize = 3;
 
-/// Whether go-to-definition profiling is enabled, controlled by the
-/// PYREFLY_PROFILE_GTD environment variable.
-static PROFILE_GTD_ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("PYREFLY_PROFILE_GTD").is_ok());
+/// Go-to-definition profiling configuration, controlled by the
+/// PYREFLY_PROFILE_GTD environment variable. When set to a file path,
+/// profiling output is appended to that file. When set to "1" or empty,
+/// output goes to stderr.
+static PROFILE_GTD_OUTPUT: LazyLock<Option<ProfileOutput>> = LazyLock::new(|| {
+    let val = std::env::var("PYREFLY_PROFILE_GTD").ok()?;
+    if val.is_empty() || val == "1" {
+        Some(ProfileOutput::Stderr)
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&val)
+            .ok()?;
+        Some(ProfileOutput::File(std::sync::Mutex::new(file)))
+    }
+});
+
+enum ProfileOutput {
+    Stderr,
+    File(std::sync::Mutex<std::fs::File>),
+}
+
+impl ProfileOutput {
+    fn write_line(&self, line: &str) {
+        match self {
+            ProfileOutput::Stderr => {
+                eprintln!("{line}");
+            }
+            ProfileOutput::File(mutex) => {
+                if let Ok(mut f) = mutex.lock() {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+    }
+}
 
 /// A single timing entry in a go-to-definition profiling session.
 struct GtdProfileEntry {
@@ -210,7 +244,7 @@ struct GtdProfiler {
 impl GtdProfiler {
     /// Returns a profiler only if PYREFLY_PROFILE_GTD is set.
     fn new_if_enabled(context: String) -> Option<Self> {
-        if *PROFILE_GTD_ENABLED {
+        if PROFILE_GTD_OUTPUT.is_some() {
             Some(Self {
                 start: Instant::now(),
                 entries: Vec::with_capacity(8),
@@ -230,16 +264,22 @@ impl GtdProfiler {
         });
     }
 
-    /// Print the profiling table to stderr and consume the profiler.
+    /// Print the profiling table and consume the profiler.
     fn finish(self) {
+        let Some(output) = PROFILE_GTD_OUTPUT.as_ref() else {
+            return;
+        };
         let total = self.start.elapsed();
         let total_ms = total.as_secs_f64() * 1000.0;
-        eprintln!("[pyrefly-gtd-profile] Go-to-definition: {}", self.context);
-        eprintln!(
+        output.write_line(&format!(
+            "[pyrefly-gtd-profile] Go-to-definition: {}",
+            self.context
+        ));
+        output.write_line(&format!(
             "[pyrefly-gtd-profile] {:<40} {:>10} {:>7} Metadata",
             "Step", "Time(ms)", "%"
-        );
-        eprintln!("[pyrefly-gtd-profile] {}", "-".repeat(80));
+        ));
+        output.write_line(&format!("[pyrefly-gtd-profile] {}", "-".repeat(80)));
         for entry in &self.entries {
             let ms = entry.duration.as_secs_f64() * 1000.0;
             let pct = if total_ms > 0.0 {
@@ -247,19 +287,19 @@ impl GtdProfiler {
             } else {
                 0.0
             };
-            eprintln!(
+            output.write_line(&format!(
                 "[pyrefly-gtd-profile] {:<40} {:>10.3} {:>6.1}% {}",
                 entry.step,
                 ms,
                 pct,
                 entry.metadata.as_deref().unwrap_or("")
-            );
+            ));
         }
-        eprintln!("[pyrefly-gtd-profile] {}", "-".repeat(80));
-        eprintln!(
+        output.write_line(&format!("[pyrefly-gtd-profile] {}", "-".repeat(80)));
+        output.write_line(&format!(
             "[pyrefly-gtd-profile] {:<40} {:>10.3} {:>6.1}%",
             "TOTAL", total_ms, 100.0
-        );
+        ));
     }
 }
 
@@ -1051,7 +1091,7 @@ impl<'a> Transaction<'a> {
         name: Name,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
-        let profiling = *PROFILE_GTD_ENABLED;
+        let profiling = PROFILE_GTD_OUTPUT.is_some();
         let t_start = if profiling {
             Some(Instant::now())
         } else {
@@ -1066,12 +1106,14 @@ impl<'a> Transaction<'a> {
             let handle = self.import_handle_with_preference(handle, m, preference)?;
             match self.get_exports(&handle).get(&name) {
                 Some(ExportLocation::ThisModule(export)) => {
-                    if let Some(t) = t_start {
-                        eprintln!(
+                    if let Some(t) = t_start
+                        && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+                    {
+                        output.write_line(&format!(
                             "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops)",
                             t.elapsed().as_secs_f64() * 1000.0,
                             hop_count
-                        );
+                        ));
                     }
                     return Some((handle.clone(), export.clone()));
                 }
@@ -1084,12 +1126,14 @@ impl<'a> Transaction<'a> {
                         let sub_handle =
                             self.import_handle_with_preference(&handle, submodule, preference)?;
                         let docstring_range = self.get_module_docstring_range(&sub_handle);
-                        if let Some(t) = t_start {
-                            eprintln!(
-                                "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, submodule)",
-                                t.elapsed().as_secs_f64() * 1000.0,
-                                hop_count
-                            );
+                        if let Some(t) = t_start
+                            && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+                        {
+                            output.write_line(&format!(
+                                    "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, submodule)",
+                                    t.elapsed().as_secs_f64() * 1000.0,
+                                    hop_count
+                                ));
                         }
                         return Some((
                             sub_handle,
@@ -1105,23 +1149,27 @@ impl<'a> Transaction<'a> {
                     m = *module;
                 }
                 None => {
-                    if let Some(t) = t_start {
-                        eprintln!(
-                            "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, not found)",
-                            t.elapsed().as_secs_f64() * 1000.0,
-                            hop_count
-                        );
+                    if let Some(t) = t_start
+                        && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+                    {
+                        output.write_line(&format!(
+                                "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, not found)",
+                                t.elapsed().as_secs_f64() * 1000.0,
+                                hop_count
+                            ));
                     }
                     return None;
                 }
             }
         }
-        if let Some(t) = t_start {
-            eprintln!(
+        if let Some(t) = t_start
+            && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+        {
+            output.write_line(&format!(
                 "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, gas exhausted)",
                 t.elapsed().as_secs_f64() * 1000.0,
                 hop_count
-            );
+            ));
         }
         None
     }
@@ -1261,7 +1309,7 @@ impl<'a> Transaction<'a> {
         attr_name: &Name,
         pyi_definition: &TextRangeWithModule,
     ) -> Option<(Module, TextRange, Option<TextRange>)> {
-        let t = if *PROFILE_GTD_ENABLED {
+        let t = if PROFILE_GTD_OUTPUT.is_some() {
             Some(Instant::now())
         } else {
             None
@@ -1271,11 +1319,13 @@ impl<'a> Transaction<'a> {
             .import_handle_prefer_executable(request_handle, pyi_definition.module.name(), None)
             .finding()?;
         if executable_handle.path().style() != ModuleStyle::Executable {
-            if let Some(t) = t {
-                eprintln!(
+            if let Some(t) = t
+                && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+            {
+                output.write_line(&format!(
                     "[pyrefly-gtd-profile]     stub_to_source_mapping: {:.3}ms (no executable)",
                     t.elapsed().as_secs_f64() * 1000.0
-                );
+                ));
             }
             return None;
         }
@@ -1294,8 +1344,10 @@ impl<'a> Transaction<'a> {
             &context,
             attr_name,
         );
-        if let Some(t) = t {
-            eprintln!(
+        if let Some(t) = t
+            && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+        {
+            output.write_line(&format!(
                 "[pyrefly-gtd-profile]     stub_to_source_mapping: {:.3}ms ({})",
                 t.elapsed().as_secs_f64() * 1000.0,
                 if result.is_some() {
@@ -1303,7 +1355,7 @@ impl<'a> Transaction<'a> {
                 } else {
                     "not found"
                 }
-            );
+            ));
         }
         let (def_range, docstring_range) = result?;
         Some((executable_module, def_range, docstring_range))
@@ -1455,7 +1507,7 @@ impl<'a> Transaction<'a> {
         base_type: Type,
         name: &Name,
     ) -> Vec<FindDefinitionItemWithDocstring> {
-        let t = if *PROFILE_GTD_ENABLED {
+        let t = if PROFILE_GTD_OUTPUT.is_some() {
             Some(Instant::now())
         } else {
             None
@@ -1483,11 +1535,13 @@ impl<'a> Transaction<'a> {
                 }
             })
             .unwrap_or_default();
-        if let Some(t) = t {
-            eprintln!(
+        if let Some(t) = t
+            && let Some(output) = PROFILE_GTD_OUTPUT.as_ref()
+        {
+            output.write_line(&format!(
                 "[pyrefly-gtd-profile]     ad_hoc_solve: {:.3}ms",
                 t.elapsed().as_secs_f64() * 1000.0
-            );
+            ));
         }
         result
     }
