@@ -9,6 +9,8 @@ use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::time::Duration;
+use std::time::Instant;
 
 use dupe::Dupe;
 use fuzzy_matcher::FuzzyMatcher;
@@ -183,6 +185,83 @@ pub enum DisplayTypeErrors {
 
 const RESOLVE_EXPORT_INITIAL_GAS: Gas = Gas::new(100);
 pub const MIN_CHARACTERS_TYPED_AUTOIMPORT: usize = 3;
+
+/// Whether go-to-definition profiling is enabled, controlled by the
+/// PYREFLY_PROFILE_GTD environment variable.
+static PROFILE_GTD_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("PYREFLY_PROFILE_GTD").is_ok());
+
+/// A single timing entry in a go-to-definition profiling session.
+struct GtdProfileEntry {
+    step: &'static str,
+    duration: Duration,
+    metadata: Option<String>,
+}
+
+/// Accumulates timing data for a go-to-definition request.
+/// Created via `new_if_enabled()`, which returns `None` when profiling is off.
+struct GtdProfiler {
+    start: Instant,
+    entries: Vec<GtdProfileEntry>,
+    /// Contextual info printed in the header (file path, position).
+    context: String,
+}
+
+impl GtdProfiler {
+    /// Returns a profiler only if PYREFLY_PROFILE_GTD is set.
+    fn new_if_enabled(context: String) -> Option<Self> {
+        if *PROFILE_GTD_ENABLED {
+            Some(Self {
+                start: Instant::now(),
+                entries: Vec::with_capacity(8),
+                context,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Record a completed step with its duration and optional metadata.
+    fn record(&mut self, step: &'static str, duration: Duration, metadata: Option<String>) {
+        self.entries.push(GtdProfileEntry {
+            step,
+            duration,
+            metadata,
+        });
+    }
+
+    /// Print the profiling table to stderr and consume the profiler.
+    fn finish(self) {
+        let total = self.start.elapsed();
+        let total_ms = total.as_secs_f64() * 1000.0;
+        eprintln!("[pyrefly-gtd-profile] Go-to-definition: {}", self.context);
+        eprintln!(
+            "[pyrefly-gtd-profile] {:<40} {:>10} {:>7} Metadata",
+            "Step", "Time(ms)", "%"
+        );
+        eprintln!("[pyrefly-gtd-profile] {}", "-".repeat(80));
+        for entry in &self.entries {
+            let ms = entry.duration.as_secs_f64() * 1000.0;
+            let pct = if total_ms > 0.0 {
+                ms / total_ms * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[pyrefly-gtd-profile] {:<40} {:>10.3} {:>6.1}% {}",
+                entry.step,
+                ms,
+                pct,
+                entry.metadata.as_deref().unwrap_or("")
+            );
+        }
+        eprintln!("[pyrefly-gtd-profile] {}", "-".repeat(80));
+        eprintln!(
+            "[pyrefly-gtd-profile] {:<40} {:>10.3} {:>6.1}%",
+            "TOTAL", total_ms, 100.0
+        );
+    }
+}
 
 /// Determines what to do when finding definitions. Do we continue searching, or stop somewhere intermediate?
 #[derive(Clone, Copy, Debug)]
@@ -972,13 +1051,28 @@ impl<'a> Transaction<'a> {
         name: Name,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
+        let profiling = *PROFILE_GTD_ENABLED;
+        let t_start = if profiling {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let mut hop_count = 0u32;
         let mut m = module_name;
         let mut gas = RESOLVE_EXPORT_INITIAL_GAS;
         let mut name = name;
         while !gas.stop() {
+            hop_count += 1;
             let handle = self.import_handle_with_preference(handle, m, preference)?;
             match self.get_exports(&handle).get(&name) {
                 Some(ExportLocation::ThisModule(export)) => {
+                    if let Some(t) = t_start {
+                        eprintln!(
+                            "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops)",
+                            t.elapsed().as_secs_f64() * 1000.0,
+                            hop_count
+                        );
+                    }
                     return Some((handle.clone(), export.clone()));
                 }
                 Some(ExportLocation::OtherModule(module, aliased_name)) => {
@@ -990,6 +1084,13 @@ impl<'a> Transaction<'a> {
                         let sub_handle =
                             self.import_handle_with_preference(&handle, submodule, preference)?;
                         let docstring_range = self.get_module_docstring_range(&sub_handle);
+                        if let Some(t) = t_start {
+                            eprintln!(
+                                "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, submodule)",
+                                t.elapsed().as_secs_f64() * 1000.0,
+                                hop_count
+                            );
+                        }
                         return Some((
                             sub_handle,
                             Export {
@@ -1003,8 +1104,24 @@ impl<'a> Transaction<'a> {
                     }
                     m = *module;
                 }
-                None => return None,
+                None => {
+                    if let Some(t) = t_start {
+                        eprintln!(
+                            "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, not found)",
+                            t.elapsed().as_secs_f64() * 1000.0,
+                            hop_count
+                        );
+                    }
+                    return None;
+                }
             }
+        }
+        if let Some(t) = t_start {
+            eprintln!(
+                "[pyrefly-gtd-profile]     resolve_named_import: {:.3}ms ({} hops, gas exhausted)",
+                t.elapsed().as_secs_f64() * 1000.0,
+                hop_count
+            );
         }
         None
     }
@@ -1144,11 +1261,22 @@ impl<'a> Transaction<'a> {
         attr_name: &Name,
         pyi_definition: &TextRangeWithModule,
     ) -> Option<(Module, TextRange, Option<TextRange>)> {
+        let t = if *PROFILE_GTD_ENABLED {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let context = AttributeContext::from_module(&pyi_definition.module, pyi_definition.range)?;
         let executable_handle = self
             .import_handle_prefer_executable(request_handle, pyi_definition.module.name(), None)
             .finding()?;
         if executable_handle.path().style() != ModuleStyle::Executable {
+            if let Some(t) = t {
+                eprintln!(
+                    "[pyrefly-gtd-profile]     stub_to_source_mapping: {:.3}ms (no executable)",
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             return None;
         }
         let _ = self.get_exports(&executable_handle);
@@ -1161,12 +1289,23 @@ impl<'a> Transaction<'a> {
             .0
             .into()
         });
-        let (def_range, docstring_range) =
-            crate::state::lsp_attributes::definition_from_executable_ast(
-                ast.as_ref(),
-                &context,
-                attr_name,
-            )?;
+        let result = crate::state::lsp_attributes::definition_from_executable_ast(
+            ast.as_ref(),
+            &context,
+            attr_name,
+        );
+        if let Some(t) = t {
+            eprintln!(
+                "[pyrefly-gtd-profile]     stub_to_source_mapping: {:.3}ms ({})",
+                t.elapsed().as_secs_f64() * 1000.0,
+                if result.is_some() {
+                    "found"
+                } else {
+                    "not found"
+                }
+            );
+        }
+        let (def_range, docstring_range) = result?;
         Some((executable_module, def_range, docstring_range))
     }
 
@@ -1316,27 +1455,41 @@ impl<'a> Transaction<'a> {
         base_type: Type,
         name: &Name,
     ) -> Vec<FindDefinitionItemWithDocstring> {
-        self.ad_hoc_solve(handle, |solver| {
-            let completions = |ty| solver.completions(ty, Some(name), false);
+        let t = if *PROFILE_GTD_ENABLED {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let result = self
+            .ad_hoc_solve(handle, |solver| {
+                let completions = |ty| solver.completions(ty, Some(name), false);
 
-            match base_type {
-                Type::Union(box Union { members: tys, .. }) | Type::Intersect(box (tys, _)) => tys
-                    .into_iter()
-                    .filter_map(|ty_| {
-                        self.find_definition_for_base_type(
-                            handle,
-                            preference,
-                            completions(ty_),
-                            name,
-                        )
-                    })
-                    .collect(),
-                ty => self
-                    .find_definition_for_base_type(handle, preference, completions(ty), name)
-                    .map_or(vec![], |item| vec![item]),
-            }
-        })
-        .unwrap_or_default()
+                match base_type {
+                    Type::Union(box Union { members: tys, .. }) | Type::Intersect(box (tys, _)) => {
+                        tys.into_iter()
+                            .filter_map(|ty_| {
+                                self.find_definition_for_base_type(
+                                    handle,
+                                    preference,
+                                    completions(ty_),
+                                    name,
+                                )
+                            })
+                            .collect()
+                    }
+                    ty => self
+                        .find_definition_for_base_type(handle, preference, completions(ty), name)
+                        .map_or(vec![], |item| vec![item]),
+                }
+            })
+            .unwrap_or_default();
+        if let Some(t) = t {
+            eprintln!(
+                "[pyrefly-gtd-profile]     ad_hoc_solve: {:.3}ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        result
     }
 
     fn find_definition_for_operator(
@@ -1594,10 +1747,31 @@ impl<'a> Transaction<'a> {
         position: TextSize,
         preference: FindPreference,
     ) -> Vec<FindDefinitionItemWithDocstring> {
+        self.find_definition_impl(handle, position, preference, &mut None)
+    }
+
+    /// Internal implementation of find_definition with optional profiling support.
+    /// When `profiler` is `Some`, records per-step timing data for analysis.
+    fn find_definition_impl(
+        &self,
+        handle: &Handle,
+        position: TextSize,
+        preference: FindPreference,
+        profiler: &mut Option<GtdProfiler>,
+    ) -> Vec<FindDefinitionItemWithDocstring> {
+        let t = Instant::now();
         let Some(mod_module) = self.get_ast(handle) else {
             return vec![];
         };
+        if let Some(p) = profiler.as_mut() {
+            p.record("get_ast", t.elapsed(), None);
+        }
+
+        let t = Instant::now();
         let covering_nodes = Ast::locate_node(&mod_module, position);
+        if let Some(p) = profiler.as_mut() {
+            p.record("locate_node", t.elapsed(), None);
+        }
 
         if covering_nodes
             .iter()
@@ -1608,7 +1782,57 @@ impl<'a> Transaction<'a> {
             return vec![definition];
         }
 
-        match Self::identifier_from_covering_nodes(&covering_nodes) {
+        let t = Instant::now();
+        let id_ctx = Self::identifier_from_covering_nodes(&covering_nodes);
+        if let Some(p) = profiler.as_mut() {
+            let ctx_name = match &id_ctx {
+                Some(ic) => match &ic.context {
+                    IdentifierContext::Expr(ExprContext::Store) => "Expr(Store)",
+                    IdentifierContext::Expr(_) => "Expr(Load)",
+                    IdentifierContext::Attribute { .. } => "Attribute",
+                    IdentifierContext::ImportedModule { .. } => "ImportedModule",
+                    IdentifierContext::ImportedName { .. } => "ImportedName",
+                    IdentifierContext::FunctionDef { .. } => "FunctionDef",
+                    IdentifierContext::MethodDef { .. } => "MethodDef",
+                    IdentifierContext::ClassDef { .. } => "ClassDef",
+                    IdentifierContext::Parameter => "Parameter",
+                    IdentifierContext::TypeParameter => "TypeParameter",
+                    IdentifierContext::KeywordArgument(_) => "KeywordArgument",
+                    IdentifierContext::ExceptionHandler => "ExceptionHandler",
+                    IdentifierContext::PatternMatch(_) => "PatternMatch",
+                },
+                None => "None",
+            };
+            p.record(
+                "identify_context",
+                t.elapsed(),
+                Some(format!("context={ctx_name}")),
+            );
+        }
+
+        // Compute the handler label before the match consumes id_ctx.
+        let handler_label: &'static str = match &id_ctx {
+            Some(ic) => match &ic.context {
+                IdentifierContext::Expr(ExprContext::Store) => "handler:name_def",
+                IdentifierContext::Expr(_) => "handler:name_use",
+                IdentifierContext::Attribute { .. } => "handler:attribute",
+                IdentifierContext::ImportedModule { .. } => "handler:imported_module",
+                IdentifierContext::ImportedName { .. } => "handler:imported_name",
+                IdentifierContext::FunctionDef { .. } => "handler:function_def",
+                IdentifierContext::MethodDef { .. } => "handler:method_def",
+                IdentifierContext::ClassDef { .. } => "handler:class_def",
+                IdentifierContext::Parameter => "handler:parameter",
+                IdentifierContext::TypeParameter => "handler:type_parameter",
+                IdentifierContext::KeywordArgument(_) => "handler:keyword_argument",
+                IdentifierContext::ExceptionHandler | IdentifierContext::PatternMatch(_) => {
+                    "handler:exception_pattern"
+                }
+            },
+            None => "handler:operator_or_none",
+        };
+
+        let t = Instant::now();
+        let result = match id_ctx {
             Some(IdentifierWithContext {
                 identifier: id,
                 context: IdentifierContext::Expr(expr_context),
@@ -1779,7 +2003,11 @@ impl<'a> Transaction<'a> {
                 // Fall back to operator handling
                 self.find_definition_for_operator(handle, &covering_nodes, preference)
             }
+        };
+        if let Some(p) = profiler.as_mut() {
+            p.record(handler_label, t.elapsed(), None);
         }
+        result
     }
 
     /// Get the definition we should point at for `None`.
@@ -1808,21 +2036,46 @@ impl<'a> Transaction<'a> {
     }
 
     pub fn goto_definition(&self, handle: &Handle, position: TextSize) -> Vec<TextRangeWithModule> {
-        let mut definitions = self.find_definition(
+        let mut profiler = GtdProfiler::new_if_enabled(format!("{}:{:?}", handle.path(), position));
+
+        let t = Instant::now();
+        let mut definitions = self.find_definition_impl(
             handle,
             position,
             FindPreference {
                 prefer_pyi: false,
                 ..Default::default()
             },
+            &mut profiler,
         );
+        if let Some(p) = profiler.as_mut() {
+            p.record(
+                "find_definition(prefer_py)",
+                t.elapsed(),
+                Some(format!("{} results", definitions.len())),
+            );
+        }
+
         // Add pyi definitions if we haven't found any py definition
         if definitions.is_empty() {
-            definitions.append(&mut self.find_definition(
+            let t = Instant::now();
+            definitions.append(&mut self.find_definition_impl(
                 handle,
                 position,
                 FindPreference::default(),
+                &mut profiler,
             ));
+            if let Some(p) = profiler.as_mut() {
+                p.record(
+                    "find_definition(fallback_pyi)",
+                    t.elapsed(),
+                    Some(format!("{} results", definitions.len())),
+                );
+            }
+        }
+
+        if let Some(p) = profiler {
+            p.finish();
         }
 
         definitions.into_map(|item| TextRangeWithModule::new(item.module, item.definition_range))
